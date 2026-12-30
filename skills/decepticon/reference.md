@@ -172,6 +172,9 @@ tool errors, so they must not be interpreted as empty evidence.
 - `decepticon_plugin_disable(name)` deactivates an optional bundle for the
   running session. The core `standard` bundle cannot be disabled.
 
+On the Rust runtime, enabling `plugins` needs an admitted OpenShell workspace
+(`DECEPTICON_OPENSHELL_ENDPOINT`); without one the call fails and changes nothing.
+
 Bundle names are restricted to lowercase letters, digits, `_`, and `-`.
 Runtime changes do not persist across server restarts; set
 `DECEPTICON_PLUGINS` to change the startup bundle list. API errors are MCP

@@ -4,9 +4,8 @@
  * OSS default loads the ``standard`` bundle only (21 official graphs).
  * The ``plugins`` bundle ships extras (vulnresearch orchestrator + its
  * 5 specialists) but is off by default. /plugins lets the operator
- * toggle bundles without restarting the Python LangGraph container.
- * The Rust Quantum API exposes the inventory but currently cannot toggle
- * bundles, and marks that capability in its response.
+ * toggle bundles without restarting the server. A server that cannot
+ * toggle bundles says so with ``toggle_supported: false``.
  *
  * Usage:
  *   /plugins                  Show every bundle + enabled state
@@ -42,6 +41,9 @@ interface ToggleResponse {
   skipped: string[];
 }
 
+const TOGGLE_UNAVAILABLE =
+  "Bundle changes are unavailable in this runtime. Set DECEPTICON_PLUGINS and restart it instead.";
+
 function apiBase(): string {
   return process.env.DECEPTICON_API_URL || "http://localhost:2024";
 }
@@ -57,8 +59,7 @@ function formatList(data: ListResponse): string {
   }
   lines.push("");
   if (data.toggle_supported === false) {
-    lines.push("Bundle changes are unavailable in this Rust runtime.");
-    lines.push("Plugin graphs and runtime activation are not implemented yet.");
+    lines.push(TOGGLE_UNAVAILABLE);
     return lines.join("\n");
   }
   lines.push("Usage:");
@@ -132,7 +133,7 @@ const plugins: Command = {
       try {
         const inventory = await getJson<ListResponse>(`${apiBase()}/_decepticon/bundles`);
         if (inventory.toggle_supported === false) {
-          ctx.addSystemEvent("Bundle changes are unavailable in this Rust runtime. Plugin graphs and runtime activation are not implemented yet.");
+          ctx.addSystemEvent(TOGGLE_UNAVAILABLE);
           return;
         }
         const url = `${apiBase()}/_decepticon/bundles/${encodeURIComponent(bundle)}/${sub}`;

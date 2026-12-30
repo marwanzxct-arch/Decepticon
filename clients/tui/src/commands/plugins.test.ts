@@ -57,7 +57,7 @@ function invoke(args: string): Promise<string> {
   });
 }
 
-it("shows the Rust bundle inventory without offering unavailable toggles", async () => {
+it("shows the bundle inventory without offering toggles the server reports as unavailable", async () => {
   await withBundleApi(false, async requests => {
     const listing = await invoke("");
     expect(listing).toContain("[on]  standard");
@@ -70,8 +70,8 @@ it("shows the Rust bundle inventory without offering unavailable toggles", async
   });
 });
 
-it("keeps legacy Python bundle toggles when the capability field is absent", async () => {
-  await withBundleApi(undefined, async requests => {
+it.each([true, undefined])("toggles bundles when toggle_supported is %s", async toggleSupported => {
+  await withBundleApi(toggleSupported, async requests => {
     const listing = await invoke("");
     expect(listing).toContain("/plugins enable <name>");
     expect(await invoke("enable plugins")).toContain("Bundle 'plugins' enabled.");
