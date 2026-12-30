@@ -1,9 +1,15 @@
+mod bundle_server;
+
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use decepticon_quantum_runtime::{
+    operator_api::BundleRuntime,
+    runtime_bundles::{PLUGIN_GRAPH_IDS, STANDARD_GRAPH_IDS},
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -168,6 +174,48 @@ async fn stdio_initialize_lists_tools_and_pages_graphs() {
 
     drop(stdin);
     let _ = child.kill().await;
+}
+
+#[tokio::test]
+async fn plugin_tools_toggle_a_running_rust_server() {
+    let server = bundle_server::serve(
+        STANDARD_GRAPH_IDS,
+        BundleRuntime {
+            admitted_openshell: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_decepticon-mcp"))
+        .args(["--transport", "stdio"])
+        .env("DECEPTICON_API_URL", &server.base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}),
+    )
+    .await;
+    for (id, action, enabled) in [(2, "enable", true), (3, "disable", false)] {
+        let response = rpc(
+            &mut stdin,
+            &mut stdout,
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":format!("decepticon_plugin_{action}"),"arguments":{"name":"plugins"}}}),
+        )
+        .await;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        assert_eq!(
+            response["result"]["structuredContent"],
+            json!({"bundle": "plugins", "enabled": enabled, "graphs": PLUGIN_GRAPH_IDS, "skipped": []})
+        );
+    }
 }
 
 #[tokio::test]

@@ -500,7 +500,7 @@ impl McpServer {
         let inventory = self.plugin_bundles().await?;
         if inventory.get("toggle_supported") == Some(&Value::Bool(false)) {
             return Err(
-                "Bundle changes are unavailable in this Rust runtime. Plugin graphs and runtime activation are not implemented yet."
+                "Bundle changes are unavailable in this runtime. Set DECEPTICON_PLUGINS and restart it instead."
                     .into(),
             );
         }

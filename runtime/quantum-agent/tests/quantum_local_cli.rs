@@ -1,17 +1,14 @@
+mod bundle_server;
+
 use std::process::Command;
 
-use decepticon_quantum_runtime::operator_api;
+use decepticon_quantum_runtime::{operator_api, runtime_bundles::STANDARD_GRAPH_IDS};
 use serde_json::{Value, json};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn binary_reads_the_real_quantum_operator_contract() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        axum::serve(listener, operator_api::routes([]))
-            .await
-            .unwrap();
-    });
+    let server = bundle_server::serve(STANDARD_GRAPH_IDS, Default::default(), None).await;
+    let url = server.base.clone();
 
     let binary = env!("CARGO_BIN_EXE_quantum_local");
     let protocol = Command::new(binary)
@@ -38,10 +35,9 @@ async fn binary_reads_the_real_quantum_operator_contract() {
     );
     let inventory: Value = serde_json::from_slice(&inventory.stdout).unwrap();
     assert_eq!(inventory["bundles"][0]["name"], "standard");
-    assert_eq!(inventory["toggle_supported"], false);
+    assert_eq!(inventory["toggle_supported"], true);
     assert!(inventory["resolution"]["source"].as_str().is_some());
     assert!(inventory["resolution"]["enabled"].as_array().is_some());
-    server.abort();
 }
 
 #[test]
@@ -61,7 +57,7 @@ async fn binary_pages_real_quantum_thread_records_without_exposing_private_metad
         quantum_agent_api::GraphRegistry::new(),
     ))
     .await
-    .merge(operator_api::routes([]));
+    .merge(operator_api::routes(Default::default()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -207,7 +203,7 @@ async fn binary_reads_one_scoped_thread_status_without_exposing_private_state() 
         quantum_agent_api::GraphRegistry::new(),
     ))
     .await
-    .merge(operator_api::routes([]));
+    .merge(operator_api::routes(Default::default()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });

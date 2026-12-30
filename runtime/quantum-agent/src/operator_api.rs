@@ -1,7 +1,7 @@
-//! Read-only operator contracts used by the local CLI and TUI.
+//! Operator contracts used by the local CLI and TUI.
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path},
     http::StatusCode,
@@ -9,55 +9,15 @@ use axum::{
 };
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
 
 use crate::agent::intake;
-use crate::runtime_bundles::{
-    PLUGIN_GRAPH_IDS, PluginResolution, STANDARD_GRAPH_IDS, selected_plugin_resolution,
-};
 
+mod bundles;
 mod roe_preflight;
+pub use bundles::BundleRuntime;
 pub(crate) use roe_preflight::preflight_reviewed;
 
 const MAX_ROE_BYTES: usize = 1_048_576;
-// These are the two OSS bundles in the Python graph manifest. Their order is
-// part of the CLI inventory response; enabled state comes from Quantum's
-// actual registered graph IDs, never from the manifest or environment alone.
-#[derive(Clone, Serialize)]
-struct BundleStatus {
-    name: &'static str,
-    enabled: bool,
-    graphs: &'static [&'static str],
-}
-
-#[derive(Clone, Serialize)]
-struct BundlesResponse {
-    bundles: [BundleStatus; 2],
-    toggle_supported: bool,
-    resolution: PluginResolution,
-}
-
-fn bundle_inventory(
-    graph_ids: impl IntoIterator<Item = String>,
-) -> Result<BundlesResponse, StatusCode> {
-    let registered: HashSet<String> = graph_ids.into_iter().collect();
-    Ok(BundlesResponse {
-        toggle_supported: false,
-        resolution: selected_plugin_resolution().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        bundles: [
-            BundleStatus {
-                name: "standard",
-                enabled: STANDARD_GRAPH_IDS.iter().all(|id| registered.contains(*id)),
-                graphs: STANDARD_GRAPH_IDS,
-            },
-            BundleStatus {
-                name: "plugins",
-                enabled: PLUGIN_GRAPH_IDS.iter().all(|id| registered.contains(*id)),
-                graphs: PLUGIN_GRAPH_IDS,
-            },
-        ],
-    })
-}
 
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -191,18 +151,19 @@ struct LocalProtocol {
     capabilities: [&'static str; 4],
 }
 
-pub fn routes(graph_ids: impl IntoIterator<Item = String>) -> Router {
-    let graph_ids: Vec<String> = graph_ids.into_iter().collect();
+/// The operator routes. The bundle routes read the live graph registry, so they
+/// need the `Extension<App>` that Quantum adds to custom routes.
+pub fn routes(bundle_runtime: BundleRuntime) -> Router {
     Router::new()
         .route("/_decepticon/local/protocol", get(local_protocol))
         .route("/_decepticon/roles/{role}/purpose", get(role_purpose))
+        .route("/_decepticon/bundles", get(bundles::list))
+        .route("/_decepticon/bundles/{name}/enable", post(bundles::enable))
         .route(
-            "/_decepticon/bundles",
-            get(move || {
-                let graph_ids = graph_ids.clone();
-                async move { bundle_inventory(graph_ids).map(Json) }
-            }),
+            "/_decepticon/bundles/{name}/disable",
+            post(bundles::disable),
         )
+        .layer(Extension(bundle_runtime))
         .route(
             "/_decepticon/roe/validate",
             post(validate_roe).layer(DefaultBodyLimit::max(MAX_ROE_BYTES + 1)),

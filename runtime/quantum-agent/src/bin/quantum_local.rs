@@ -527,7 +527,11 @@ mod tests {
 
     #[tokio::test]
     async fn reads_real_quantum_protocol_and_bundles() {
-        let (url, task) = serve(decepticon_quantum_runtime::operator_api::routes([])).await;
+        let mut config = quantum_agent_api::ServerConfig::in_memory(Default::default());
+        config.http.app = Some(decepticon_quantum_runtime::operator_api::routes(
+            Default::default(),
+        ));
+        let (url, task) = serve(quantum_agent_api::app(config).await).await;
         let protocol = run(Args {
             api_url: url.clone(),
             command: Command::Protocol,
@@ -666,13 +670,14 @@ mod tests {
             json!([{"thread_id":"c7d9c82f-8e31-447f-834e-f014bb13f0c0","updated_at":"2026-12-13T00:00:00Z","metadata":{"engagement_name":"local-review","assistantId":"decepticon"}}]),
             json!([{"thread_id":"c7d9c82f-8e31-447f-834e-f014bb13f0c0","updated_at":"2026-12-13T00:00:00Z","metadata":{"engagement_name":"local-review","workspace_path":"/foreign","assistantId":"decepticon"}}]),
         ] {
-            let router = decepticon_quantum_runtime::operator_api::routes([]).route(
-                "/threads/search",
-                post(move || {
-                    let rows = rows.clone();
-                    async move { Json(rows) }
-                }),
-            );
+            let router = decepticon_quantum_runtime::operator_api::routes(Default::default())
+                .route(
+                    "/threads/search",
+                    post(move || {
+                        let rows = rows.clone();
+                        async move { Json(rows) }
+                    }),
+                );
             let (url, task) = serve(router).await;
             let result = run(Args {
                 api_url: url,

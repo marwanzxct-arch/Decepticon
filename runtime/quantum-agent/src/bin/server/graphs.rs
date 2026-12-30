@@ -18,7 +18,7 @@ use decepticon_quantum_runtime::{
     model_route::ResolvedModelRoute,
     operator_api, planning, roles,
     run_controls::RunControlsMiddleware,
-    runtime_bundles::selected_runtime_bundles,
+    runtime_bundles::{PLUGIN_GRAPH_IDS, STANDARD_GRAPH_IDS, selected_runtime_bundles},
 };
 use quantum_agent_api::{auth::Auth, launch::Setup};
 use quantum_agent_harness::agents::MiddlewareRef;
@@ -81,7 +81,8 @@ pub(super) fn configure(
                 None,
             )
         });
-    let selected = selected.require_admitted_plugins(scanner_binding.is_some())?;
+    let admitted_openshell = scanner_binding.is_some();
+    let selected = selected.require_admitted_plugins(admitted_openshell)?;
     let intake_model = model.clone();
     let intake_model_info = model_info.clone();
     setup.graph(intake::GRAPH_ID, move || {
@@ -166,57 +167,62 @@ pub(super) fn configure(
         }
     };
     let roster = roles::builtin_roster();
-    if selected.standard {
-        let autohunt_graph = planning_graph.clone();
-        setup.graph("soundwave", move || planning_graph("soundwave"))?;
-        setup.graph("autohunt", move || autohunt_graph("autohunt"))?;
-        for spec in roles::for_parent(&roster.specs, "decepticon", &["standard"]) {
-            let graph_id = spec.name.clone();
-            let role_name = graph_id.clone();
-            let environment = specialist_environment.clone();
-            setup.graph(&graph_id, move || environment.build(&role_name))?;
-            setup.describe(&graph_id, &spec.description);
-        }
-        #[cfg(unix)]
-        let ops_notification = opscontrol.as_ref().map(|client| {
-            Arc::new(OpsNotificationMiddleware::new(client.clone())) as MiddlewareRef
-        });
-        #[cfg(not(unix))]
-        let ops_notification: Option<MiddlewareRef> = None;
-        #[cfg(unix)]
-        let ops_tools = opscontrol
-            .as_ref()
-            .map(|client| opscontrol::tools(client.clone()))
-            .unwrap_or_default();
-        #[cfg(not(unix))]
-        let ops_tools = Vec::new();
-        let extra_subagents = match &blue {
-            blue::BlueEnable::On { model_name } => {
-                match blue::compile_subagent(&assignments, &template, model_name) {
-                    Ok(subagent) => vec![subagent],
-                    Err(error) => {
-                        eprintln!(
-                            "Blue subagent factory failed for {model_name}; leaving the Red graph running: {error}"
-                        );
-                        Vec::new()
-                    }
+    // Declare both bundles so the operator API can toggle them while the server
+    // runs. Only the selected bundles compile and serve at startup.
+    let autohunt_graph = planning_graph.clone();
+    setup.dormant_graph("soundwave", move || planning_graph("soundwave"))?;
+    setup.dormant_graph("autohunt", move || autohunt_graph("autohunt"))?;
+    for spec in roles::for_parent(&roster.specs, "decepticon", &["standard"]) {
+        let graph_id = spec.name.clone();
+        let role_name = graph_id.clone();
+        let environment = specialist_environment.clone();
+        setup.dormant_graph(&graph_id, move || environment.build(&role_name))?;
+        setup.describe(&graph_id, &spec.description);
+    }
+    #[cfg(unix)]
+    let ops_notification = opscontrol
+        .as_ref()
+        .map(|client| Arc::new(OpsNotificationMiddleware::new(client.clone())) as MiddlewareRef);
+    #[cfg(not(unix))]
+    let ops_notification: Option<MiddlewareRef> = None;
+    #[cfg(unix)]
+    let ops_tools = opscontrol
+        .as_ref()
+        .map(|client| opscontrol::tools(client.clone()))
+        .unwrap_or_default();
+    #[cfg(not(unix))]
+    let ops_tools = Vec::new();
+    let extra_subagents = match &blue {
+        blue::BlueEnable::On { model_name } => {
+            match blue::compile_subagent(&assignments, &template, model_name) {
+                Ok(subagent) => vec![subagent],
+                Err(error) => {
+                    eprintln!(
+                        "Blue subagent factory failed for {model_name}; leaving the Red graph running: {error}"
+                    );
+                    Vec::new()
                 }
             }
-            blue::BlueEnable::Off => Vec::new(),
-        };
-        let coordinator = CoordinatorEnvironment {
-            specialists: specialist_environment.clone(),
-            model,
-            model_info,
-            model_config,
-            assignment: coordinator_assignment,
-            prompt,
-            step_limit,
-            ops_tools,
-            ops_notification,
-            extra_subagents,
-        };
-        setup.graph("decepticon", move || coordinator.build())?;
+        }
+        blue::BlueEnable::Off => Vec::new(),
+    };
+    let coordinator = CoordinatorEnvironment {
+        specialists: specialist_environment.clone(),
+        model,
+        model_info,
+        model_config,
+        assignment: coordinator_assignment,
+        prompt,
+        step_limit,
+        ops_tools,
+        ops_notification,
+        extra_subagents,
+    };
+    setup.dormant_graph("decepticon", move || coordinator.build())?;
+    if selected.standard {
+        for graph_id in STANDARD_GRAPH_IDS {
+            setup.initially_enable(graph_id)?;
+        }
     }
     if let blue::BlueEnable::On { model_name } = &blue {
         let autobot_assignments = assignments.clone();
@@ -227,23 +233,30 @@ pub(super) fn configure(
         })?;
         setup.describe(blue::GRAPH_ID, blue::SUBAGENT_DESCRIPTION);
     }
-    if selected.plugins {
-        for spec in roles::for_parent(&roster.specs, "vulnresearch", &["plugins"]) {
-            let graph_id = spec.name.clone();
-            let role_name = graph_id.clone();
-            let environment = specialist_environment.clone();
-            setup.graph(&graph_id, move || environment.build(&role_name))?;
-            setup.describe(&graph_id, &spec.description);
-        }
+    for spec in roles::for_parent(&roster.specs, "vulnresearch", &["plugins"]) {
+        let graph_id = spec.name.clone();
+        let role_name = graph_id.clone();
         let environment = specialist_environment.clone();
-        setup.graph("vulnresearch", move || environment.build_vulnresearch())?;
+        setup.dormant_graph(&graph_id, move || environment.build(&role_name))?;
+        setup.describe(&graph_id, &spec.description);
+    }
+    let environment = specialist_environment.clone();
+    setup.dormant_graph("vulnresearch", move || environment.build_vulnresearch())?;
+    if selected.plugins {
+        for graph_id in PLUGIN_GRAPH_IDS {
+            setup.initially_enable(graph_id)?;
+        }
     }
     let mut limits = assistant_limits::graph_limits(&setup.graphs, step_limit);
     if setup.graphs.ids().iter().any(|id| id == blue::GRAPH_ID) {
         limits.insert(blue::GRAPH_ID.into(), blue::RECURSION_LIMIT);
     }
     setup.routes(
-        operator_api::routes(setup.graphs.ids()).merge(dc_v1::routes(dc_v1::loopback_base())),
+        operator_api::routes(operator_api::BundleRuntime {
+            admitted_openshell,
+            step_limit,
+        })
+        .merge(dc_v1::routes(dc_v1::loopback_base())),
     );
     assistant_limits::spawn_seed(limits);
     Ok(())

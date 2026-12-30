@@ -479,8 +479,9 @@ The default Compose sandbox service still uses `decepticon-sandbox` and
 starts `python3 -m decepticon_sandbox.server`. The Skillogy service still
 uses the Python Skillogy image. Source Compose `langgraph` does not depend
 on Skillogy. `GET /dc/v1` still reports `default_path: false`. Quantum
-bundle toggle remains unsupported. Python checkpoints are not yet
-resumable in Rust.
+bundles can be toggled at runtime through `/_decepticon/bundles`; the change
+lasts until the server restarts, and enabling `plugins` needs an admitted
+OpenShell workspace. Python checkpoints are not yet resumable in Rust.
 
 Switch the Compose service only after the domain tools,
 middleware, and API flow pass parity checks. At that point remove the Python

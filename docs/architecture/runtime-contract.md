@@ -158,7 +158,9 @@ still uses the Python path above.
 |---|---|
 | `GET /_decepticon/local/protocol` | Quantum local CLI |
 | `GET /_decepticon/roles/{role}/purpose` | present |
-| `GET /_decepticon/bundles` | inventory present; `toggle_supported` is false |
+| `GET /_decepticon/bundles` | present; `toggle_supported` is true |
+| `POST /_decepticon/bundles/{name}/enable` | present; `plugins` needs an admitted OpenShell workspace |
+| `POST /_decepticon/bundles/{name}/disable` | present; `standard` is refused, as in Python |
 | `POST /_decepticon/roe/validate` | present |
 | `POST /_decepticon/roe/preflight` | Quantum only |
 
@@ -201,9 +203,10 @@ Rust path.
 
 - Quantum `GET /_decepticon/bundles` omits Python `resolution` fields.
   Open PR 1836 claims that field set; this contract does not close it.
-- Quantum bundle toggle is unsupported. Source Compose TUI and MCP
-  enable and disable fail closed while `toggle_supported` is false.
-  Published `v2.2.2` still uses the Python toggle path.
+- Quantum bundle toggles apply to one server process and, as in Python,
+  do not survive a restart. Several Quantum instances behind one address
+  do not share the toggled state. Without an admitted OpenShell workspace,
+  enabling `plugins` answers 409, matching the startup check.
 - Plugin graphs remain incomplete on the Quantum server relative to
   the Python catalog. Quantum registers AutoBot graph
   `autobot` only when `DECEPTICON_ENABLE_BLUE=1` and

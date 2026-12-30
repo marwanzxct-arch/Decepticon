@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use quantum_agent_api::App;
+use quantum_agent_api::error::ApiError;
 use quantum_agent_api::registry::GraphRegistry;
 use quantum_agent_api::state::default_assistant_id;
 use serde_json::{Map, Value, json};
@@ -24,6 +26,30 @@ pub fn graph_limits(graphs: &GraphRegistry, coordinator: usize) -> BTreeMap<Stri
         limits.insert(graph_id, effective_recursion_limit(budget, Some(hooks)));
     }
     limits
+}
+
+/// Write `limits` onto the active system default assistants of this process.
+pub async fn store(app: &App, limits: &BTreeMap<String, usize>) -> Result<(), ApiError> {
+    for (graph_id, limit) in limits {
+        app.meta
+            .assistant_update(&default_assistant_id(graph_id), &mut |assistant| {
+                if assistant.metadata.get("created_by").and_then(Value::as_str) != Some("system")
+                    || assistant
+                        .config
+                        .get("recursion_limit")
+                        .and_then(Value::as_u64)
+                        == Some(*limit as u64)
+                {
+                    return false;
+                }
+                let mut config = assistant.config.as_object().cloned().unwrap_or_default();
+                config.insert("recursion_limit".into(), json!(limit));
+                assistant.config = Value::Object(config);
+                true
+            })
+            .await?;
+    }
+    Ok(())
 }
 
 /// After the listener accepts assistant updates, write `limits` and retry until GET matches.
