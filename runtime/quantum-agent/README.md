@@ -241,7 +241,8 @@ provision and verify an OpenShell binding for a run before any filesystem
 operation uses that run's backend; the default server does not yet supply
 that resolver.
 The RoE time-window slot now checks before the agent starts and before each
-model call. It pauses a checkpointed graph for resume or ends a graph without
+model call. With trusted state configured it reads the windows from the
+approved RoE there and requires the workspace copy to match. It pauses a checkpointed graph for resume or ends a graph without
 a checkpointer. The Rust `time_window_resume` binary uses the pinned Quantum
 SDK to list interrupted threads and resume only due time-window pauses, with
 one-shot, list and watch modes. Four selection tests pass. Live one-shot and
@@ -267,11 +268,13 @@ its optional policy block because the primary slot already adds one. Its
 detector matches 15 Python-recorded cases. Skill-loader names currently use
 Python's documented fallback set; live registry trust resolution remains pending.
 The opt-in HITL approval slot now matches the Python high-impact rules and
-uses `<workspace>/approvals/{requests,decisions}.jsonl`. It polls decisions
-asynchronously, denies high-impact calls on timeout,
-and supports operator redirects. The engagement filesystem reserves
-`approvals/` for operator writes. An end-to-end operator UI and sandbox
-access check is still needed before this gate can protect a live engagement.
+uses `approvals/{requests,decisions}.jsonl` in the engagement's host-only
+trusted state directory when `DECEPTICON_TRUSTED_STATE_ROOT` or
+`DECEPTICON_TRUSTED_STATE_DIR` is set, as Compose does. A decision written in
+the sandbox-writable workspace is then ignored. Without trusted state it uses
+`<workspace>/approvals`. It polls decisions asynchronously, denies high-impact
+calls on timeout, and supports operator redirects. An end-to-end operator UI
+is still needed before this gate can protect a live engagement.
 After the step-budget integration, a local server process answered `/ok` and
 `/assistants/search` with the `decepticon` graph using a disposable model key.
 With the Quantum API's Postgres feature enabled, a separate local test stored

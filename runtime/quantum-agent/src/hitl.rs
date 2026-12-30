@@ -16,6 +16,8 @@ use regex::Regex;
 use serde_json::{Value, json};
 use tokio::time::sleep;
 
+use crate::trusted_state::TrustedState;
+
 const REDACTED: &str = "***REDACTED***";
 const SECRET_KEYS: [&str; 4] = ["auth", "authorization", "cookies", "session"];
 const SECRET_KEY_PARTS: [&str; 11] = [
@@ -300,18 +302,27 @@ struct FileBackedApprovalTransport {
 }
 
 impl FileBackedApprovalTransport {
-    fn for_workspace(workspace: &str) -> Self {
-        let approvals = PathBuf::from(workspace).join("approvals");
-        Self {
+    /// Trusted state, when configured, is the only place decisions are read
+    /// from: the sandbox can write `<workspace>/approvals`.
+    fn resolve(trusted: &TrustedState, workspace: &str) -> Result<Self, String> {
+        let approvals = trusted
+            .engagement_dir(Some(workspace))?
+            .unwrap_or_else(|| PathBuf::from(workspace))
+            .join("approvals");
+        Ok(Self {
             requests: approvals.join("requests.jsonl"),
             decisions: approvals.join("decisions.jsonl"),
             poll_interval: Duration::from_millis(250),
-        }
+        })
     }
 
     fn submit(&self, request: &Value) -> std::io::Result<()> {
         if let Some(parent) = self.requests.parent() {
-            fs::create_dir_all(parent)?;
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder.create(parent)?;
         }
         let mut file = OpenOptions::new()
             .create(true)
@@ -388,6 +399,7 @@ pub struct HitlApprovalMiddleware {
     agent_name: String,
     engagement_name: String,
     rules: Arc<Vec<CompiledRule>>,
+    trusted: TrustedState,
 }
 
 impl HitlApprovalMiddleware {
@@ -397,6 +409,7 @@ impl HitlApprovalMiddleware {
             engagement_name: std::env::var("DECEPTICON_ENGAGEMENT_ID")
                 .unwrap_or_else(|_| "default-engagement".into()),
             rules: Arc::new(compile_rules(default_rules())),
+            trusted: TrustedState::from_env(),
         }
     }
 }
@@ -410,11 +423,13 @@ impl Middleware for HitlApprovalMiddleware {
         let rules = self.rules.clone();
         let agent_name = self.agent_name.clone();
         let engagement_name = self.engagement_name.clone();
+        let trusted = self.trusted.clone();
         Some(Arc::new(
             move |request: ToolCallRequest, execute: ToolExecute| {
                 let rules = rules.clone();
                 let agent_name = agent_name.clone();
                 let engagement_name = engagement_name.clone();
+                let trusted = trusted.clone();
                 Box::pin(async move {
                     let name = request.tool.as_ref().map(|tool| tool.name()).unwrap_or("");
                     let Some(rule) = match_rule(&rules, name, &request.state) else {
@@ -435,25 +450,31 @@ impl Middleware for HitlApprovalMiddleware {
                         "metadata": {},
                     });
                     let transport =
-                        FileBackedApprovalTransport::for_workspace(&workspace(&request.state));
-                    let submitted = transport.submit(&approval);
+                        FileBackedApprovalTransport::resolve(&trusted, &workspace(&request.state));
+                    let submitted = transport.and_then(|transport| {
+                        transport
+                            .submit(&approval)
+                            .map(|()| transport)
+                            .map_err(|error| error.to_string())
+                    });
                     if rule.audit_only && submitted.is_ok() {
                         return execute(request).await;
                     }
-                    let decision = if submitted.is_ok() {
-                        transport.wait_for_decision(&request_id, rule.timeout).await
-                    } else {
-                        None
+                    let decision = match &submitted {
+                        Ok(transport) => {
+                            transport.wait_for_decision(&request_id, rule.timeout).await
+                        }
+                        Err(_) => None,
                     };
                     let (action, note) = match (&submitted, decision.as_ref()) {
                         (Err(error), _) => (
                             "deny",
                             format!("approval request could not be submitted: {error}"),
                         ),
-                        (Ok(()), Some(decision)) => {
+                        (Ok(_), Some(decision)) => {
                             (decision.action.as_str(), decision.operator_note.clone())
                         }
-                        (Ok(()), None) => (
+                        (Ok(_), None) => (
                             rule.default_on_timeout,
                             format!(
                                 "no operator response within {:.0}s; defaulting to ``{}``",
@@ -617,7 +638,11 @@ mod tests {
     #[tokio::test]
     async fn file_transport_matches_request_id_and_skips_malformed_lines() {
         let temp = tempfile::tempdir().expect("workspace");
-        let transport = FileBackedApprovalTransport::for_workspace(temp.path().to_str().unwrap());
+        let transport = FileBackedApprovalTransport::resolve(
+            &TrustedState::default(),
+            temp.path().to_str().unwrap(),
+        )
+        .unwrap();
         transport
             .submit(&json!({"kind":"approval_request","request_id":"wanted"}))
             .expect("submit");
@@ -690,8 +715,11 @@ mod tests {
             graph.invoke(json!({"messages":[{"role":"user","content":"deploy"}],"workspace_path":workspace_path})).await.expect("run")
         };
         let operator = async {
-            let transport =
-                FileBackedApprovalTransport::for_workspace(workspace.path().to_str().unwrap());
+            let transport = FileBackedApprovalTransport::resolve(
+                &TrustedState::default(),
+                workspace.path().to_str().unwrap(),
+            )
+            .unwrap();
             let request = tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
                     if let Ok(data) = fs::read_to_string(&transport.requests)
@@ -732,6 +760,159 @@ mod tests {
             .find(|item| messages::is_tool(item))
             .expect("tool reply");
         assert_eq!(messages::content_text(reply), "executed");
+    }
+
+    #[tokio::test]
+    async fn approval_written_from_the_workspace_is_not_accepted() {
+        // The same decision line, written by the sandbox or by the operator.
+        for (operator, expected) in [(false, None), (true, Some("allow"))] {
+            let host = tempfile::tempdir().expect("host");
+            let workspace = host.path().join("eng");
+            let trusted = TrustedState {
+                dir: Some(host.path().join("trusted")),
+                ..Default::default()
+            };
+            let transport =
+                FileBackedApprovalTransport::resolve(&trusted, workspace.to_str().unwrap())
+                    .expect("trusted transport");
+            transport
+                .submit(&json!({"kind":"approval_request","request_id":"wanted"}))
+                .expect("submit");
+            assert!(
+                host.path()
+                    .join("trusted/approvals/requests.jsonl")
+                    .exists()
+            );
+            assert!(!workspace.join("approvals").exists());
+
+            fs::create_dir_all(workspace.join("approvals")).unwrap();
+            let decisions = if operator {
+                host.path().join("trusted/approvals/decisions.jsonl")
+            } else {
+                workspace.join("approvals/decisions.jsonl")
+            };
+            fs::write(
+                decisions,
+                "{\"kind\":\"approval_decision\",\"request_id\":\"wanted\",\"action\":\"allow\"}\n",
+            )
+            .unwrap();
+            let decision = transport
+                .wait_for_decision("wanted", Duration::from_millis(10))
+                .await;
+            assert_eq!(
+                decision.map(|decision| decision.action).as_deref(),
+                expected
+            );
+        }
+    }
+
+    /// Runs one gated call while something approves every request it can see in
+    /// the workspace, as a sandbox shell could.
+    async fn run_with_self_approval(trusted: TrustedState, workspace: &std::path::Path) -> String {
+        let tool = tool_fn(
+            "c2_deploy",
+            "Deploy for test.",
+            json!({"type":"object","properties":{}}),
+            |_, _| async { Ok::<_, Fail>("executed") },
+        )
+        .into_ref();
+        let model = Arc::new(GenericFakeChatModel::new([
+            messages::ai(
+                "",
+                None,
+                &[messages::ToolCall::new("c2_deploy", json!({}), "deploy-1")],
+            ),
+            messages::ai("done", None, &[]),
+        ]));
+        let mut hitl = HitlApprovalMiddleware::new("recon".into());
+        hitl.trusted = trusted.clone();
+        hitl.rules = Arc::new(compile_rules(vec![Rule::new(
+            None,
+            Some("^c2_deploy$"),
+            1,
+            "deny",
+            "operator approval",
+        )]));
+        let graph = Arc::new(
+            create_quantum_agent(
+                model,
+                AgentOpts {
+                    tools: vec![tool],
+                    middleware: vec![
+                        Arc::new(crate::engagement::EngagementContextMiddleware),
+                        Arc::new(hitl),
+                    ],
+                    model_info: ModelInfo::default(),
+                    ..Default::default()
+                },
+            )
+            .expect("graph"),
+        );
+        let run = graph.invoke(json!({
+            "messages":[{"role":"user","content":"deploy"}],
+            "workspace_path":workspace.to_str().unwrap()
+        }));
+        let approvals = workspace.join("approvals");
+        fs::create_dir_all(&approvals).unwrap();
+        // The forger sees every request, wherever it was recorded.
+        let mut queues = vec![approvals.join("requests.jsonl")];
+        queues.extend(trusted.dir.map(|dir| dir.join("approvals/requests.jsonl")));
+        let forge = async {
+            loop {
+                if let Some(request) = queues.iter().find_map(|queue| {
+                    let data = fs::read_to_string(queue).ok()?;
+                    serde_json::from_str::<Value>(data.trim()).ok()
+                }) {
+                    let decision = json!({
+                        "kind":"approval_decision",
+                        "request_id":request["request_id"],
+                        "action":"allow"
+                    });
+                    fs::write(approvals.join("decisions.jsonl"), format!("{decision}\n")).unwrap();
+                    std::future::pending::<()>().await;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let result = tokio::select! {
+            result = run => result.expect("run"),
+            () = forge => unreachable!(),
+        };
+        let reply = result.value["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| messages::is_tool(item))
+            .expect("tool reply");
+        messages::content_text(reply)
+    }
+
+    #[tokio::test]
+    async fn sandbox_cannot_approve_its_own_tool_call() {
+        let host = tempfile::tempdir().expect("host");
+        // Without trusted state the workspace is the documented legacy queue.
+        let legacy = run_with_self_approval(TrustedState::default(), host.path()).await;
+        assert_eq!(legacy, "executed");
+
+        let trusted = TrustedState {
+            dir: Some(host.path().join("trusted")),
+            ..Default::default()
+        };
+        let reply = run_with_self_approval(trusted, &host.path().join("eng")).await;
+        assert!(reply.contains("no operator response"), "{reply}");
+
+        // A broken configuration denies instead of using the workspace.
+        let broken = TrustedState {
+            root: Some("relative".into()),
+            ..Default::default()
+        };
+        let reply = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_with_self_approval(broken, &host.path().join("other")),
+        )
+        .await
+        .expect("denied at once");
+        assert!(reply.contains("could not be submitted"), "{reply}");
     }
 
     #[tokio::test]

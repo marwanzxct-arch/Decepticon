@@ -3,9 +3,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::trusted_state::TrustedState;
 use crate::work_store::Sha256Digest;
 use chrono::{DateTime, Utc};
-use quantum_agent_harness::agents::{Fut, HookOut, Middleware};
+use quantum_agent_harness::agents::{Fut, HookOut, Middleware, StateUpdate};
 use quantum_agent_harness::prelude::{Fail, NodeCtx, StateKey, messages};
 use serde_json::{Map, Value, json};
 
@@ -126,6 +127,35 @@ fn load_optional_windows(workspace: Option<&str>) -> Windows {
     }
 }
 
+/// Windows for a run that is not bound to an approved Work digest.
+///
+/// Trusted state, when configured, is the only authority: the sandbox can write
+/// the workspace RoE, so any gap or mismatch refuses the run. The legacy
+/// workspace read stays for processes without trusted state.
+fn load_run_windows(trusted: &TrustedState, workspace: Option<&str>) -> Result<Windows, String> {
+    let Some(dir) = trusted.engagement_dir(workspace)? else {
+        return Ok(load_optional_windows(workspace));
+    };
+    let Some(raw) = TrustedState::approved_roe(&dir, workspace)? else {
+        return Ok(Windows::default());
+    };
+    let roe = serde_json::from_slice::<Value>(&raw)
+        .map_err(|error| format!("approved RoE is not valid JSON: {error}"))?;
+    let machine = roe
+        .get("machine_enforcement")
+        .and_then(Value::as_object)
+        .filter(|machine| !machine.is_empty())
+        .ok_or("approved RoE has no machine_enforcement block")?;
+    let parse = |key| {
+        parse_windows(machine.get(key), false)
+            .map_err(|()| format!("approved RoE has invalid {key}"))
+    };
+    Ok(Windows {
+        authorized: parse("authorized_windows")?,
+        blackout: parse("blackout_windows")?,
+    })
+}
+
 fn evaluate(now: DateTime<Utc>, windows: &Windows) -> Option<Decision> {
     for (start, end) in &windows.blackout {
         if *start <= now && now < *end {
@@ -180,6 +210,28 @@ fn next_allowed_at(now: DateTime<Utc>, windows: &Windows) -> Option<DateTime<Utc
         .find(|candidate| evaluate(*candidate, windows).is_none())
 }
 
+fn end_run(decision: &Decision, phase: &str, details: Value) -> StateUpdate {
+    let when = if phase == "start" {
+        "before it started"
+    } else {
+        "during execution"
+    };
+    let resume = details["resume_at"].as_str().map_or_else(
+        || " No future authorized window is configured.".to_string(),
+        |at| format!(" The window next opens at {at}."),
+    );
+    let text = format!(
+        "[TIME_WINDOW] Run stopped {when}: {}. {}.{resume}",
+        decision.code, decision.detail
+    );
+    let mut message = messages::ai(text, None, &[]);
+    message["additional_kwargs"] = json!({(STOP_KEY): details});
+    vec![
+        ("jump_to".into(), json!("end")),
+        ("messages".into(), json!([message])),
+    ]
+}
+
 type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 
 pub struct TimeWindowMiddleware {
@@ -187,6 +239,7 @@ pub struct TimeWindowMiddleware {
     pause: Option<bool>,
     approved_roe_sha256: Option<Sha256Digest>,
     policy_reader: PolicyReader,
+    trusted: TrustedState,
 }
 
 impl Default for TimeWindowMiddleware {
@@ -196,6 +249,7 @@ impl Default for TimeWindowMiddleware {
             pause: None,
             approved_roe_sha256: None,
             policy_reader: Arc::new(|path: &Path| std::fs::read(path)),
+            trusted: TrustedState::from_env(),
         }
     }
 }
@@ -224,13 +278,14 @@ impl TimeWindowMiddleware {
         phase: &str,
     ) -> Result<HookOut, Fail> {
         let workspace = state.get("workspace_path").and_then(Value::as_str);
-        let optional_windows = self
-            .approved_roe_sha256
-            .is_none()
-            .then(|| load_optional_windows(workspace));
+        let run_windows = if self.approved_roe_sha256.is_none() {
+            load_run_windows(&self.trusted, workspace)
+        } else {
+            Ok(Windows::default())
+        };
         loop {
             let windows = if let Some(digest) = &self.approved_roe_sha256 {
-                load_approved_windows(workspace, digest, &self.policy_reader).map_err(|error| {
+                Ok(load_approved_windows(workspace, digest, &self.policy_reader).map_err(|error| {
                 let message = match error {
                     ApprovedPolicyError::MissingOrInvalid =>
                         "ROE_CONFIG_MISSING: approved time-window policy is missing or invalid",
@@ -238,15 +293,25 @@ impl TimeWindowMiddleware {
                         "ROE_DIGEST_MISMATCH: time-window policy differs from approved RoE bytes",
                 };
                 Fail::Py("ValueError", message.into())
-            })?
+            })?)
             } else {
-                optional_windows.clone().unwrap_or_default()
+                run_windows.clone()
             };
             let now = (self.clock)();
-            let Some(decision) = evaluate(now, &windows) else {
-                return Ok(None);
+            let (decision, resume_at) = match &windows {
+                Ok(windows) => match evaluate(now, windows) {
+                    Some(decision) => (decision, next_allowed_at(now, windows)),
+                    None => return Ok(None),
+                },
+                Err(detail) => (
+                    Decision {
+                        code: "ROE_CONFIG_MISSING",
+                        detail: detail.clone(),
+                    },
+                    None,
+                ),
             };
-            let resume_at = next_allowed_at(now, &windows).map(|when| when.to_rfc3339());
+            let resume_at = resume_at.map(|when| when.to_rfc3339());
             let details = json!({
                 "kind": PAUSE_KIND,
                 "phase": phase,
@@ -262,25 +327,7 @@ impl TimeWindowMiddleware {
                 ctx.interrupt(details)?;
                 continue;
             }
-            let when = if phase == "start" {
-                "before it started"
-            } else {
-                "during execution"
-            };
-            let resume = resume_at.map_or_else(
-                || " No future authorized window is configured.".to_string(),
-                |at| format!(" The window next opens at {at}."),
-            );
-            let text = format!(
-                "[TIME_WINDOW] Run stopped {when}: {}. {}.{resume}",
-                decision.code, decision.detail
-            );
-            let mut message = messages::ai(text, None, &[]);
-            message["additional_kwargs"] = json!({(STOP_KEY): details});
-            return Ok(Some(vec![
-                ("jump_to".into(), json!("end")),
-                ("messages".into(), json!([message])),
-            ]));
+            return Ok(Some(end_run(&decision, phase, details)));
         }
     }
 }
@@ -634,6 +681,106 @@ mod tests {
         };
         assert!(format!("{error:?}").contains("ROE_DIGEST_MISMATCH"));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Runs a graph that has trusted state configured. Returns the stop code
+    /// (empty when the run finished) and the number of model calls.
+    async fn invoke_trusted(trusted: &Path, workspace: &Path) -> (String, usize) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let middleware = TimeWindowMiddleware {
+            clock: Arc::new(|| Utc.with_ymd_and_hms(2026, 11, 12, 12, 0, 0).unwrap()),
+            trusted: TrustedState {
+                dir: Some(trusted.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let graph = create_quantum_agent(
+            Arc::new(CountingModel(calls.clone())),
+            AgentOpts {
+                middleware: vec![Arc::new(middleware)],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let result = Arc::new(graph)
+            .invoke(json!({
+                "messages": [{"role": "user", "content": "go"}],
+                "workspace_path": workspace.to_str().unwrap()
+            }))
+            .await
+            .unwrap();
+        let last = result.value["messages"].as_array().unwrap().last().unwrap();
+        let code = last["additional_kwargs"][STOP_KEY]["code"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        (code, calls.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn workspace_roe_cannot_widen_the_trusted_window() {
+        const OPEN: &str = r#"{"machine_enforcement":{"authorized_windows":[["2020-01-01T00:00:00Z","2030-01-01T00:00:00Z"]]}}"#;
+        const CLOSED: &str = r#"{"machine_enforcement":{"authorized_windows":[["2026-11-12T13:00:00Z","2026-11-12T14:00:00Z"]]}}"#;
+        const BAD_BLACKOUT: &str =
+            r#"{"machine_enforcement":{"blackout_windows":[["bad","bad"]]}}"#;
+        let missing = "ROE_CONFIG_MISSING";
+        for (label, trusted_roe, workspace_roe, code, model_calls) in [
+            ("approved open window", Some(OPEN), Some(OPEN), "", 1),
+            (
+                "approved closed window",
+                Some(CLOSED),
+                Some(CLOSED),
+                "OUTSIDE_TESTING_WINDOW",
+                0,
+            ),
+            (
+                "widened in the workspace",
+                Some(CLOSED),
+                Some(OPEN),
+                missing,
+                0,
+            ),
+            ("deleted from the workspace", Some(CLOSED), None, missing, 0),
+            (
+                "written only in the workspace",
+                None,
+                Some(OPEN),
+                missing,
+                0,
+            ),
+            (
+                "malformed",
+                Some(BAD_BLACKOUT),
+                Some(BAD_BLACKOUT),
+                missing,
+                0,
+            ),
+            ("no scope yet", None, None, "", 1),
+        ] {
+            let host = tempfile::tempdir().unwrap();
+            let trusted = host.path().join("trusted");
+            let workspace = host.path().join("eng");
+            std::fs::create_dir(&trusted).unwrap();
+            std::fs::create_dir_all(workspace.join("plan")).unwrap();
+            if let Some(roe) = trusted_roe {
+                std::fs::write(trusted.join("roe.json"), roe).unwrap();
+            }
+            if let Some(roe) = workspace_roe {
+                std::fs::write(workspace.join("plan/roe.json"), roe).unwrap();
+            }
+            assert_eq!(
+                invoke_trusted(&trusted, &workspace).await,
+                (code.to_string(), model_calls),
+                "{label}"
+            );
+        }
+        // An unmounted trusted directory is not an engagement without a scope.
+        let host = tempfile::tempdir().unwrap();
+        assert_eq!(
+            invoke_trusted(&host.path().join("absent"), host.path()).await,
+            (missing.to_string(), 0)
+        );
     }
 
     #[tokio::test]
