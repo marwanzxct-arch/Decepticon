@@ -137,6 +137,28 @@ class ImagePathTests(unittest.TestCase):
         for command in ("check", "test", "clippy"):
             self.assertIn(f"cargo +1.100 {command} --locked --all-targets", commands)
 
+    def test_web_changes_select_standalone_cargo_lane(self) -> None:
+        for changed in (
+            "sandbox/tools/web/Cargo.toml",
+            "sandbox/tools/web/Cargo.lock",
+            "sandbox/tools/web/src/lib.rs",
+            "sandbox/tools/web/assets/waf_profiles.yaml",
+            "sandbox/tools/web/tests/cli.rs",
+            "sandbox/tools/web/tests/fixtures/phase0.json",
+            ".github/workflows/ci.yml",
+        ):
+            with self.subTest(changed=changed):
+                self.assertTrue(matches(self.app["web"], changed))
+        self.assertFalse(matches(self.app["web"], "sandbox/tools/scanner/src/lib.rs"))
+
+        job = self.workflow["jobs"]["sandbox-web"]
+        self.assertEqual(job["needs"], "changes")
+        self.assertEqual(job["if"], "needs.changes.outputs.web == 'true'")
+        self.assertEqual(job["defaults"]["run"]["working-directory"], "sandbox/tools/web")
+        self.assertIn("sandbox-web", self.workflow["jobs"]["ci-ok"]["needs"])
+        commands = "\n".join(step.get("run", "") for step in job["steps"])
+        self.assertIn("cargo +1.100 test --locked --all-targets", commands)
+
     def test_new_unmatched_copy_fails_source_coverage(self) -> None:
         image = "skillogy"
         dockerfile = (ROOT / "containers" / f"{image}.Dockerfile").read_text()
