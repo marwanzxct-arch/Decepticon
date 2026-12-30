@@ -81,7 +81,7 @@ the same way regardless.
    make ci-test        # just tests
    ```
    These are the local PR gates. Hosted CI also runs Rust, sandbox-scanner,
-   telemetry, and the qualification jobs listed in `.github/workflows/ci.yml`.
+   sandbox-web, telemetry, and the qualification jobs listed in `.github/workflows/ci.yml`.
 3. Open the PR against `main`. Use a Conventional-Commit-style title
    (`type(scope): description`) — this is what CONTRIBUTING.md and the
    commit log already follow.
@@ -99,7 +99,7 @@ of the lanes it needs failed or was cancelled:
 - **CLI (ubuntu-latest)** / **CLI (macos-latest)** — typecheck + build +
   test for the Ink CLI
 - **Launcher** — `go vet` + `go test`
-- **Rust**, **sandbox-scanner**, **telemetry**
+- **Rust**, **sandbox-scanner**, **sandbox-web**, **telemetry**
 - **Compose validate**, **Docker build** (amd64 + arm64)
 - **Security (pip-audit)** — dependency CVE scan
 - **actionlint** — workflow syntax

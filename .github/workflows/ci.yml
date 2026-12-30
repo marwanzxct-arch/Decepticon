@@ -59,6 +59,7 @@ jobs:
       telemetry: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.app.outputs.telemetry }}
       rust: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.app.outputs.rust }}
       scanner: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.app.outputs.scanner }}
+      web: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.app.outputs.web }}
       docker-images: ${{ github.event_name == 'workflow_dispatch' && '["langgraph","litellm","sandbox","cli","c2-sliver","skillogy","c2-havoc","quantum-agent","rea"]' || steps.docker.outputs.changes }}
       workflows: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.app.outputs.workflows }}
     steps:
@@ -96,6 +97,9 @@ jobs:
               - '.github/workflows/ci.yml'
             scanner:
               - 'sandbox/tools/scanner/**'
+              - '.github/workflows/ci.yml'
+            web:
+              - 'sandbox/tools/web/**'
               - '.github/workflows/ci.yml'
             python:
               - 'packages/decepticon/**'
@@ -295,6 +299,24 @@ jobs:
         run: cargo +1.100 test --locked --all-targets
       - name: Lint all targets
         run: cargo +1.100 clippy --locked --all-targets -- -D warnings
+
+  sandbox-web:
+    name: Sandbox web (test)
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: sandbox/tools/web
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - name: Install BoringSSL build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-dev cmake
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100 --profile minimal
+      - name: Test all targets
+        run: cargo +1.100 test --locked --all-targets
 
   # ── Compose validation guardrail ─────────────────────────────────
   # Closes #215. Catches docker-compose YAML drift early: if a future
@@ -935,6 +957,7 @@ jobs:
       - changes
       - rust
       - sandbox-scanner
+      - sandbox-web
       - compose-validate
       - python
       - cli
@@ -957,6 +980,7 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
           RUST_SELECTED: ${{ needs.changes.outputs.rust }}
           SCANNER_SELECTED: ${{ needs.changes.outputs.scanner }}
+          WEB_SELECTED: ${{ needs.changes.outputs.web }}
           COMPOSE_SELECTED: ${{ github.event_name == 'push' || needs.changes.outputs.compose == 'true' }}
           PYTHON_SELECTED: ${{ needs.changes.outputs.python }}
           CLI_SELECTED: ${{ needs.changes.outputs.cli }}
@@ -970,7 +994,7 @@ jobs:
           SECURITY_LANE_SELECTED: ${{ github.event_name == 'push' || needs.changes.outputs.security-qualification == 'true' }}
           ACTIONLINT_SELECTED: ${{ github.event_name == 'push' || needs.changes.outputs.workflows == 'true' }}
           SECRET_SCAN_SELECTED: 'true'
-          REQUIRED_JOBS: '["changes","rust","sandbox-scanner","compose-validate","python","cli","launcher","docker-build","docker-build-arm64","security","telemetry","actionlint","desktop-qualification","security-qualification","work-store-qualification","work-attach-qualification","secret-scan"]'
+          REQUIRED_JOBS: '["changes","rust","sandbox-scanner","sandbox-web","compose-validate","python","cli","launcher","docker-build","docker-build-arm64","security","telemetry","actionlint","desktop-qualification","security-qualification","work-store-qualification","work-attach-qualification","secret-scan"]'
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           bad=$(echo "$RESULTS" | jq -er --argjson required "$REQUIRED_JOBS" '
@@ -985,7 +1009,7 @@ jobs:
             echo "::error::$bad required job(s) did not succeed or intentionally skip."
             exit 1
           fi
-          for selection in "rust:$RUST_SELECTED" "sandbox-scanner:$SCANNER_SELECTED" "compose-validate:$COMPOSE_SELECTED" "python:$PYTHON_SELECTED" "cli:$CLI_SELECTED" "launcher:$LAUNCHER_SELECTED" "docker-build:$DOCKER_SELECTED" "docker-build-arm64:$DOCKER_SELECTED" "telemetry:$TELEMETRY_SELECTED" "desktop-qualification:$DESKTOP_SELECTED" "security-qualification:$SECURITY_SELECTED" "work-store-qualification:$WINDOWS_STORE_SELECTED" "work-attach-qualification:$WINDOWS_ATTACH_SELECTED" "security:$SECURITY_LANE_SELECTED" "actionlint:$ACTIONLINT_SELECTED" "secret-scan:$SECRET_SCAN_SELECTED"; do
+          for selection in "rust:$RUST_SELECTED" "sandbox-scanner:$SCANNER_SELECTED" "sandbox-web:$WEB_SELECTED" "compose-validate:$COMPOSE_SELECTED" "python:$PYTHON_SELECTED" "cli:$CLI_SELECTED" "launcher:$LAUNCHER_SELECTED" "docker-build:$DOCKER_SELECTED" "docker-build-arm64:$DOCKER_SELECTED" "telemetry:$TELEMETRY_SELECTED" "desktop-qualification:$DESKTOP_SELECTED" "security-qualification:$SECURITY_SELECTED" "work-store-qualification:$WINDOWS_STORE_SELECTED" "work-attach-qualification:$WINDOWS_ATTACH_SELECTED" "security:$SECURITY_LANE_SELECTED" "actionlint:$ACTIONLINT_SELECTED" "secret-scan:$SECRET_SCAN_SELECTED"; do
             job=${selection%%:*}
             selected=${selection#*:}
             if [ "$selected" != "true" ] && [ "$selected" != "false" ]; then
