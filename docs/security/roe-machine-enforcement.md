@@ -72,6 +72,12 @@ host-only trusted state root (``DECEPTICON_TRUSTED_STATE_ROOT``, mounted at
 The Python package path reads the approved RoE bytes from that trusted copy
 and requires the agent-writable workspace copy to match byte-for-byte; a
 missing or changed copy is ``ROE_CONFIG_MISSING`` (fail-closed).
+Source Quantum applies the same rule to its time-window slot and HITL
+approvals. One case differs: an engagement whose trusted directory exists but
+that has no ``roe.json`` in either location has no scope yet, so the Rust slot
+applies no window and the orchestrator can still chat. A RoE found only in the
+workspace is refused. An admitted WorkV1 graph keeps checking the workspace
+RoE against its stored approval digest instead.
 The runtime mounts the trusted root read-only and mounts only the bound
 engagement's ``approvals/`` directory read-write. The ``unbound`` mount used
 when Compose starts without an engagement does not grant approval access:
@@ -149,7 +155,7 @@ as the `time-window-resumer` service. A resumed run re-enters the same hook: if
 the window is open it continues exactly where it stopped, otherwise it pauses
 again. Without a checkpointer, or when no future window exists, the run ends
 instead and its final `AIMessage` carries `decepticon_time_window_stop`. Codes
-are `OUTSIDE_TESTING_WINDOW` and `BLACKOUT_WINDOW`.
+are `OUTSIDE_TESTING_WINDOW`, `BLACKOUT_WINDOW` and `ROE_CONFIG_MISSING`.
 
 Planning, reporting and source-analysis roles (soundwave, finding_reporter,
 detector, vulnresearch, blue_cell) do not carry the slot, so an engagement can

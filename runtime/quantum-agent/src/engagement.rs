@@ -17,6 +17,8 @@ use quantum_agent_harness::quantum_agent_llm::tool_node::{
 };
 use serde_json::{Map, Value, json};
 
+pub(crate) use binding::valid_label;
+
 pub struct EngagementContextMiddleware;
 
 /// The slug the launcher bound this process to. The binding check rejects any other.

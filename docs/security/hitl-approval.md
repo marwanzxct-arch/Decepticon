@@ -45,7 +45,9 @@ When trusted state is configured (`DECEPTICON_TRUSTED_STATE_ROOT` or
 `<approvals-dir>` is the host-only `approvals/` directory inside the
 engagement's trusted state (not the sandbox-writable workspace) so the model
 and sandbox cannot self-approve; without trusted state the legacy
-`<workspace>/approvals` path is used. The OSS installer does not ship a
+`<workspace>/approvals` path is used. Source Quantum resolves the same
+directory with the same rules (`runtime/quantum-agent/src/trusted_state.rs`);
+an invalid trusted-state setting denies the call. The OSS installer does not ship a
 web dashboard. Per-request resolution matters because the standard graphs are
 built once at import, but a long-lived server serves many engagements.
 
